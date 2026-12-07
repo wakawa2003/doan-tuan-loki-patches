@@ -202,5 +202,8 @@
   "Recordings": "Recordings",
   "Allow microphone access": "Allow microphone access",
   "Required for call recording. Android asks once.": "Required for call recording. Android asks once.",
-  "No recordings yet": "No recordings yet"
+  "No recordings yet": "No recordings yet",
+  "While \"Record calls\" is on, incoming and outgoing calls are saved here automatically.": "While \"Record calls\" is on, incoming and outgoing calls are saved here automatically.",
+  "Manage recordings": "Manage recordings",
+  "Opens the full list, where a long press deletes a recording.": "Opens the full list, where a long press deletes a recording."
 }

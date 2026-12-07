@@ -12,6 +12,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.media.MediaMetadataRetriever;
 import android.media.MediaRecorder;
 import android.os.Build;
 import android.provider.CallLog;
@@ -30,6 +31,9 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -60,6 +64,9 @@ public final class CallRecorder {
 
     private static final Pattern FILE_NAME = Pattern.compile(
             "^(\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2})_(Incoming|Outgoing|Missed|Rejected|Blocked|Call)_(.*)$");
+
+    /** Lengths read once per file, so the history screens do not open every recording again on each redraw. */
+    private static final Map<String, Long> DURATIONS = new ConcurrentHashMap<>();
 
     private static volatile boolean checked;
     private static volatile boolean installed;
@@ -421,6 +428,8 @@ public final class CallRecorder {
         String base = stamp(start) + "_" + label(type, incoming) + "_" + clean(who);
         File target = unique(new File(file.getParentFile(), base + ".m4a"));
         if (!move(file, target)) return;
+        // Read the length now, off the UI thread, so the history lists open without touching every file.
+        duration(target);
         LokiLog.debug("call recording: saved " + target.getName() + " (" + (target.length() / 1024) + " KB, "
                 + duration + "s)");
     }
@@ -554,6 +563,97 @@ public final class CallRecorder {
         return files;
     }
 
+    /** One saved call: the caller's name, and the line the history lists show under it. */
+    public static final class Recording {
+        public final File file;
+        public final String title;
+        public final String subtitle;
+
+        Recording(File file, String title, String subtitle) {
+            this.file = file;
+            this.title = title;
+            this.subtitle = subtitle;
+        }
+    }
+
+    /** Every finished recording, newest first, with its caller, time and length read from the file. */
+    public static List<Recording> history(Context context) {
+        List<Recording> items = new ArrayList<>();
+        for (File file : recordings(context)) items.add(describe(file));
+        return items;
+    }
+
+    /** The name, time and length one file shows in the history: Incoming · 7 Dec 2026, 22:00 · 1:23 · 890 KB. */
+    public static Recording describe(File file) {
+        String name = file.getName();
+        String base = name.endsWith(".m4a") ? name.substring(0, name.length() - 4) : name;
+        String title = base;
+        String direction = "Call";
+        long date = file.lastModified();
+
+        Matcher matcher = FILE_NAME.matcher(base);
+        if (matcher.matches()) {
+            direction = matcher.group(2);
+            String who = matcher.group(3).replace('_', ' ').trim();
+            title = who.isEmpty() ? "Unknown number" : who;
+            try {
+                Date parsed = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.ROOT).parse(matcher.group(1));
+                if (parsed != null) date = parsed.getTime();
+            } catch (Throwable ignored) {
+                // The file's own timestamp then.
+            }
+        }
+
+        String when = new SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(new Date(date));
+        long length = duration(file);
+        StringBuilder subtitle = new StringBuilder(direction).append(" \u00b7 ").append(when);
+        if (length > 0) subtitle.append(" \u00b7 ").append(clock(length));
+        subtitle.append(" \u00b7 ").append(size(file.length()));
+        return new Recording(file, title, subtitle.toString());
+    }
+
+    /** The file's length in milliseconds, cached: 0 while it is unreadable or still being written. */
+    public static long duration(File file) {
+        if (file == null) return 0;
+        String key = file.getAbsolutePath() + ":" + file.length() + ":" + file.lastModified();
+        Long known = DURATIONS.get(key);
+        if (known != null) return known;
+        long length = readDuration(file);
+        DURATIONS.put(key, length);
+        return length;
+    }
+
+    private static long readDuration(File file) {
+        MediaMetadataRetriever retriever = null;
+        try {
+            retriever = new MediaMetadataRetriever();
+            retriever.setDataSource(file.getAbsolutePath());
+            String value = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            return value == null ? 0 : Long.parseLong(value);
+        } catch (Throwable error) {
+            return 0;
+        } finally {
+            if (retriever != null) {
+                try {
+                    retriever.release();
+                } catch (Throwable ignored) {
+                    // Already released.
+                }
+            }
+        }
+    }
+
+    public static String clock(long millis) {
+        long total = millis / 1000;
+        long hours = total / 3600;
+        long minutes = (total % 3600) / 60;
+        long seconds = total % 60;
+        if (hours > 0) {
+            return String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds);
+        }
+        return String.format(Locale.ROOT, "%d:%02d", minutes, seconds);
+    }
+
     /** "3 recordings · 12.4 MB", for the Calls page. */
     public static String summary(Context context) {
         List<File> files = recordings(context);
@@ -580,10 +680,6 @@ public final class CallRecorder {
         } catch (Throwable error) {
             LokiLog.note("call recording: could not open the recordings: " + error);
         }
-    }
-
-    static Pattern fileNamePattern() {
-        return FILE_NAME;
     }
 
     private static File folder(Context context) {

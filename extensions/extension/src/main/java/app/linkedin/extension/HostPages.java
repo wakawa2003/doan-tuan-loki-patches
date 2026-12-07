@@ -36,12 +36,14 @@ final class HostPages {
         boolean imo = pkg.startsWith("com.imo.android.imoimhd");
         boolean chatgpt = pkg.startsWith("com.openai.chatgpt");
         boolean gboard = pkg.startsWith("com.google.android.inputmethod.latin");
+        SettingsActivity screen = context instanceof SettingsActivity ? (SettingsActivity) context : null;
 
         if (on(context, "app.loki.menu.premium")) pages.add(premium(splitwise, truecaller, docScanner, tasker));
         if (splitwise && on(context, "app.loki.menu.amoled")) pages.add(appearance(context));
         if (truecaller && (on(context, "app.loki.menu.aftercall") || on(context, "app.loki.menu.callrec"))) {
             pages.add(calls(context));
         }
+        if (truecaller && on(context, "app.loki.menu.callrec")) pages.add(recordings(context, screen));
         if (photos && on(context, "app.loki.menu.pixelspoof")) pages.add(backup(context));
         if (mx && (on(context, "app.loki.menu.license") || on(context, "app.loki.menu.codec"))) {
             pages.add(player(context));
@@ -315,6 +317,32 @@ final class HostPages {
             }
         }
         page.info("Caller ID", () -> "Unchanged - the popup still shows who is calling");
+        return page;
+    }
+
+    /** Every saved call, newest first, with its caller, time and length; tapping a row plays it here. */
+    private static SettingsActivity.Page recordings(Context context, SettingsActivity screen) {
+        SettingsActivity.Page page = new SettingsActivity.Page("Recordings", IconDrawable.PHONE);
+        List<CallRecorder.Recording> items = CallRecorder.history(context);
+        if (items.isEmpty()) {
+            page.info("No recordings yet", () -> "While \"Record calls\" is on, incoming and outgoing calls are saved "
+                    + "here automatically.");
+        } else {
+            for (CallRecorder.Recording item : items) {
+                boolean playing = screen != null && screen.isCallRecordingPlaying(item.file);
+                page.act((playing ? "\u25B6 " : "") + item.title, item.subtitle,
+                        () -> {
+                            if (screen != null) screen.playCallRecording(item.file);
+                        });
+            }
+        }
+        page.act("Manage recordings", "Opens the full list, where a long press deletes a recording.",
+                () -> CallRecorder.showRecordings(context));
+        if (!CallRecorder.hasPermission(context)) {
+            page.act("Allow microphone access", "Required for call recording. Android asks once.",
+                    () -> askForMicrophone(context));
+        }
+        page.reload = () -> recordings(context, screen);
         return page;
     }
 

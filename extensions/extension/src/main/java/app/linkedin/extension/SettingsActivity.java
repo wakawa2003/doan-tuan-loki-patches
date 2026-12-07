@@ -21,6 +21,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -51,6 +52,7 @@ import app.loki.extension.SplitwiseFeatures;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -100,6 +102,11 @@ public class SettingsActivity extends Activity {
         boolean ok();
     }
 
+    /** A page whose rows come from live data (the call recordings), rebuilt just before it is drawn. */
+    interface Reload {
+        Page get();
+    }
+
     static final Check YES = () -> true;
 
     /** A switch whose value is not a LinkedIn preference (Loki's own settings in other apps, the drawer icon). */
@@ -147,6 +154,8 @@ public class SettingsActivity extends Activity {
         /** Patch status only: the patches grouped for the collapsible view ({@code null} on every other page). */
         List<String> applied;
         List<String> notApplied;
+        /** When set, the rows are rebuilt from live data before every draw, so new files and the playing row show. */
+        Reload reload;
 
         Page(String title, String icon) {
             this.title = title;
@@ -544,10 +553,78 @@ public class SettingsActivity extends Activity {
     /** State change to another screen: remember this one's position, draw the next, restore its own. */
     private void navigate(Runnable change) {
         scrollOffsets.put(screenKey(), scroll.getScrollY());
+        // A call recording plays only while its page is open.
+        stopCallRecording();
         change.run();
         render();
     }
     private View restartBanner;
+
+    // region Call recordings
+
+    private MediaPlayer callPlayer;
+    private File callPlaying;
+
+    /** Plays one saved call in the recordings page; tapping the row that is already playing stops it. */
+    void playCallRecording(File file) {
+        if (file == null) return;
+        if (callPlaying != null && callPlaying.equals(file)) {
+            stopCallRecording();
+            refresh();
+            return;
+        }
+        stopCallRecording();
+        MediaPlayer next = new MediaPlayer();
+        try {
+            next.setDataSource(file.getAbsolutePath());
+            next.setOnCompletionListener(mp -> {
+                stopCallRecording();
+                refresh();
+            });
+            next.setOnErrorListener((mp, what, extra) -> {
+                LokiLog.note("call recording: player error " + what);
+                stopCallRecording();
+                refresh();
+                return true;
+            });
+            next.prepare();
+            next.start();
+            callPlayer = next;
+            callPlaying = file;
+            refresh();
+        } catch (Throwable error) {
+            releaseCallPlayer(next);
+            LokiLog.note("call recording: could not play the file: " + error);
+            refresh();
+        }
+    }
+
+    boolean isCallRecordingPlaying(File file) {
+        return callPlaying != null && callPlaying.equals(file);
+    }
+
+    private void stopCallRecording() {
+        if (callPlayer != null) {
+            try {
+                callPlayer.stop();
+            } catch (Throwable ignored) {
+                // Already stopped.
+            }
+            releaseCallPlayer(callPlayer);
+        }
+        callPlayer = null;
+        callPlaying = null;
+    }
+
+    private static void releaseCallPlayer(MediaPlayer player) {
+        try {
+            player.release();
+        } catch (Throwable ignored) {
+            // Already released.
+        }
+    }
+
+    // endregion
 
     // region Called from other classes
 
@@ -706,6 +783,18 @@ public class SettingsActivity extends Activity {
         out.putIntArray("loki.scroll.values", values);
     }
 
+    @Override
+    protected void onPause() {
+        stopCallRecording();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopCallRecording();
+        super.onDestroy();
+    }
+
     /** Rebuild the remembered positions, and reopen the page that was open before the screen was recreated. */
     private void restoreScreen(Bundle saved) {
         String[] keys = saved.getStringArray("loki.scroll.keys");
@@ -827,6 +916,11 @@ public class SettingsActivity extends Activity {
         } else if (openPage.applied != null) {
             drawStatus(openPage);
         } else {
+            // A live page (the recordings) is rebuilt now, so a new file, a deleted one or the playing row is current.
+            if (openPage.reload != null) {
+                Page fresh = openPage.reload.get();
+                if (fresh != null) openPage = fresh;
+            }
             drawRows(openPage.rows, null);
         }
     }

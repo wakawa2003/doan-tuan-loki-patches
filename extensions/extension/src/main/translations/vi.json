@@ -152,5 +152,8 @@
   "Recordings": "Bản ghi âm",
   "Allow microphone access": "Cho phép truy cập micro",
   "Required for call recording. Android asks once.": "Cần thiết để ghi âm cuộc gọi. Android chỉ hỏi một lần.",
-  "No recordings yet": "Chưa có bản ghi âm nào"
+  "No recordings yet": "Chưa có bản ghi âm nào",
+  "While \"Record calls\" is on, incoming and outgoing calls are saved here automatically.": "Khi \"Ghi âm cuộc gọi\" đang bật, cuộc gọi đến và đi được tự động lưu tại đây.",
+  "Manage recordings": "Quản lý bản ghi âm",
+  "Opens the full list, where a long press deletes a recording.": "Mở danh sách đầy đủ, nơi nhấn giữ để xoá một bản ghi âm."
 }

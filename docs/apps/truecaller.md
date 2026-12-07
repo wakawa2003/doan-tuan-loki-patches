@@ -33,10 +33,12 @@ Loki Patches → **Calls** → **Hide after-call screen**. It applies from the n
 
 1. Patch Truecaller with **Call recording (Truecaller)** ticked (it is on by default).
 2. Open Loki Patches → **Calls**, leave **Record calls** on, and tap **Allow microphone access** when Android asks.
-3. Take a call as usual. When it ends, open Loki Patches → **Calls** → **Recordings** to play or delete it.
+3. Take a call as usual. When it ends, open Loki Patches → **Recordings**: every saved call is listed with the
+   caller's name, the time and the length, and a tap plays it. **Calls** → **Recordings** opens the same list for
+   deleting (long press a recording).
 
-Each file is named `date_time_Incoming_Name.m4a` (or `Outgoing`), using the contact name from the call log. Tap a
-recording to play it, long press to delete it. Recordings stay inside the app.
+Each file is named `date_time_Incoming_Name.m4a` (or `Outgoing`), using the contact name from the call log. Recordings
+stay inside the app.
 
 **Both sides of the call:** Android 10 and newer do not give third-party apps the call-audio source. The patch tries
 it first anyway (a few manufacturer ROMs allow it), then voice communication, then the microphone. On most phones

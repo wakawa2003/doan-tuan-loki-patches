@@ -7,8 +7,7 @@ package app.loki.extension;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.Intent;
-import android.media.MediaMetadataRetriever;
+import android.content.Context;
 import android.media.MediaPlayer;
 import android.os.Bundle;
 import android.util.TypedValue;
@@ -23,12 +22,8 @@ import android.widget.ListView;
 import android.widget.TextView;
 
 import java.io.File;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
-import java.util.Locale;
-import java.util.regex.Matcher;
 
 /**
  * The recording history: one row per call, tap to play, long press to delete. Built in code because an extension
@@ -132,12 +127,11 @@ public final class CallRecordingsActivity extends Activity {
 
     private void refresh() {
         if (isFinishing()) return;
-        final List<File> files = CallRecorder.recordings(this);
+        final Context context = this;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final List<Recording> items = new ArrayList<>();
-                for (File file : files) items.add(describe(file));
+                final List<CallRecorder.Recording> items = CallRecorder.history(context);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -173,7 +167,7 @@ public final class CallRecordingsActivity extends Activity {
         return bytes;
     }
 
-    private void play(Recording recording) {
+    private void play(CallRecorder.Recording recording) {
         if (playing != null && playing.equals(recording.file)) {
             stopPlayback();
             refresh();
@@ -228,7 +222,7 @@ public final class CallRecordingsActivity extends Activity {
         if (adapter != null) adapter.setPlaying(null);
     }
 
-    private void confirmDelete(final Recording recording) {
+    private void confirmDelete(final CallRecorder.Recording recording) {
         new AlertDialog.Builder(this)
                 .setTitle("Delete recording?")
                 .setMessage(recording.title)
@@ -241,65 +235,6 @@ public final class CallRecordingsActivity extends Activity {
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
-    }
-
-    private Recording describe(File file) {
-        String name = file.getName();
-        String base = name.endsWith(".m4a") ? name.substring(0, name.length() - 4) : name;
-        String title = base;
-        String direction = "Call";
-        long date = file.lastModified();
-
-        Matcher matcher = CallRecorder.fileNamePattern().matcher(base);
-        if (matcher.matches()) {
-            direction = matcher.group(2);
-            String who = matcher.group(3).replace('_', ' ').trim();
-            title = who.isEmpty() ? "Unknown number" : who;
-            try {
-                Date parsed = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.ROOT).parse(matcher.group(1));
-                if (parsed != null) date = parsed.getTime();
-            } catch (Throwable ignored) {
-                // The file's own timestamp then.
-            }
-        }
-
-        String when = new SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(new Date(date));
-        long duration = duration(file);
-        StringBuilder subtitle = new StringBuilder(direction).append(" \u00b7 ").append(when);
-        if (duration > 0) subtitle.append(" \u00b7 ").append(clock(duration));
-        subtitle.append(" \u00b7 ").append(CallRecorder.size(file.length()));
-        return new Recording(file, title, subtitle.toString());
-    }
-
-    private static long duration(File file) {
-        MediaMetadataRetriever retriever = null;
-        try {
-            retriever = new MediaMetadataRetriever();
-            retriever.setDataSource(file.getAbsolutePath());
-            String value = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-            return value == null ? 0 : Long.parseLong(value);
-        } catch (Throwable error) {
-            return 0;
-        } finally {
-            if (retriever != null) {
-                try {
-                    retriever.release();
-                } catch (Throwable ignored) {
-                    // Already released.
-                }
-            }
-        }
-    }
-
-    private static String clock(long millis) {
-        long total = millis / 1000;
-        long hours = total / 3600;
-        long minutes = (total % 3600) / 60;
-        long seconds = total % 60;
-        if (hours > 0) {
-            return String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds);
-        }
-        return String.format(Locale.ROOT, "%d:%02d", minutes, seconds);
     }
 
     private int dp(int value) {
@@ -315,23 +250,11 @@ public final class CallRecordingsActivity extends Activity {
         return 0xFF000000;
     }
 
-    private static final class Recording {
-        final File file;
-        final String title;
-        final String subtitle;
-
-        Recording(File file, String title, String subtitle) {
-            this.file = file;
-            this.title = title;
-            this.subtitle = subtitle;
-        }
-    }
-
     private final class RecordingAdapter extends BaseAdapter {
-        final List<Recording> items = new ArrayList<>();
+        final List<CallRecorder.Recording> items = new ArrayList<>();
         private File nowPlaying;
 
-        void setItems(List<Recording> next) {
+        void setItems(List<CallRecorder.Recording> next) {
             items.clear();
             items.addAll(next);
             notifyDataSetChanged();
@@ -348,7 +271,7 @@ public final class CallRecordingsActivity extends Activity {
         }
 
         @Override
-        public Recording getItem(int position) {
+        public CallRecorder.Recording getItem(int position) {
             return items.get(position);
         }
 
@@ -364,7 +287,7 @@ public final class CallRecordingsActivity extends Activity {
                 row = LayoutInflater.from(CallRecordingsActivity.this)
                         .inflate(android.R.layout.simple_list_item_2, parent, false);
             }
-            Recording recording = items.get(position);
+            CallRecorder.Recording recording = items.get(position);
             TextView title = row.findViewById(android.R.id.text1);
             TextView subtitle = row.findViewById(android.R.id.text2);
             boolean current = nowPlaying != null && nowPlaying.equals(recording.file);
