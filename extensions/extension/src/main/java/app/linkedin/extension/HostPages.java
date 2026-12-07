@@ -326,17 +326,22 @@ final class HostPages {
         List<CallRecorder.Recording> items = CallRecorder.history(context);
         if (items.isEmpty()) {
             page.info("No recordings yet", () -> "While \"Record calls\" is on, incoming and outgoing calls are saved "
-                    + "here automatically.");
+                    + "to Music/Loki Call Recordings automatically.");
         } else {
             for (CallRecorder.Recording item : items) {
-                boolean playing = screen != null && screen.isCallRecordingPlaying(item.file);
+                boolean playing = screen != null && screen.isCallRecordingPlaying(item.uri);
                 page.act((playing ? "\u25B6 " : "") + item.title, item.subtitle,
                         () -> {
-                            if (screen != null) screen.playCallRecording(item.file);
+                            if (screen != null) screen.playCallRecording(item.uri);
+                        },
+                        () -> {
+                            if (screen != null) screen.showRecordingActions(item);
                         });
             }
         }
-        page.act("Manage recordings", "Opens the full list, where a long press deletes a recording.",
+        page.info("Saved in", () -> CallRecorder.location());
+        page.act("Manage recordings", "Long press a recording here or in the full list to share it, open it in "
+                        + "another app or delete it.",
                 () -> CallRecorder.showRecordings(context));
         if (!CallRecorder.hasPermission(context)) {
             page.act("Allow microphone access", "Required for call recording. Android asks once.",

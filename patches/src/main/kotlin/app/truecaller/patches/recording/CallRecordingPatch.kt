@@ -28,6 +28,9 @@ private val PERMISSIONS = listOf(
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
     "android.permission.POST_NOTIFICATIONS",
+    // Android 9 and older need these to write and list Music/Loki Call Recordings; newer versions use MediaStore.
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.READ_EXTERNAL_STORAGE",
 )
 
 private fun Document.element(

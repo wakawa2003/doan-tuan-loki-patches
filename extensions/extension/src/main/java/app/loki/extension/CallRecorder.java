@@ -8,14 +8,20 @@ package app.loki.extension;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ContentResolver;
+import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaRecorder;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.CallLog;
+import android.provider.MediaStore;
 import android.telephony.PhoneStateListener;
 import android.telephony.TelephonyManager;
 
@@ -26,8 +32,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -50,7 +54,11 @@ import java.util.regex.Pattern;
 public final class CallRecorder {
     private static final String FLAG = "app.loki.menu.callrec";
     private static final String SWITCH = "call_recording";
-    private static final String FOLDER = "call_recordings";
+    /** Public Music subfolder, so every file manager and USB copy can see the recordings. */
+    private static final String FOLDER = "Loki Call Recordings";
+    /** Where a call is written while it runs, before it has a caller name: app-private, short-lived. */
+    private static final String TEMP_FOLDER = "call_recordings";
+    private static final String MIME = "audio/mp4";
 
     static final int REQUEST_MIC = 7401;
 
@@ -97,11 +105,18 @@ public final class CallRecorder {
         if (checked || context == null) return;
         checked = true;
         try {
-            Context app = context.getApplicationContext();
-            if (app == null) app = context;
+            Context base = context.getApplicationContext();
+            final Context app = base == null ? context : base;
             if (!MenuInfo.on(app, FLAG)) return;
             installed = true;
             listen(app);
+            // Builds before this one kept the files in the private folder; move them to Music in the background.
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    migrate(app);
+                }
+            }, "loki-recordings-migrate").start();
             LokiLog.debug("call recording: ready");
         } catch (Throwable error) {
             LokiLog.note("call recording: could not start: " + error);
@@ -151,7 +166,13 @@ public final class CallRecorder {
     public static boolean hasPermission(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 23) return context != null;
         try {
-            return context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+            // Android 9 and older also need the storage permission to put the file in Music.
+            return Build.VERSION.SDK_INT >= 29
+                    || context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                     == PackageManager.PERMISSION_GRANTED;
         } catch (Throwable error) {
             return false;
@@ -170,6 +191,12 @@ public final class CallRecorder {
                     && activity.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
                     != PackageManager.PERMISSION_GRANTED) {
                 wanted.add("android.permission.POST_NOTIFICATIONS");
+            }
+            if (Build.VERSION.SDK_INT < 29
+                    && activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                wanted.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                wanted.add(Manifest.permission.READ_EXTERNAL_STORAGE);
             }
             if (!wanted.isEmpty()) {
                 activity.requestPermissions(wanted.toArray(new String[0]), REQUEST_MIC);
@@ -263,7 +290,7 @@ public final class CallRecorder {
         startedAt = System.currentTimeMillis();
         incomingCall = incoming;
         callNumber = number;
-        temporary = new File(folder(app), "rec_" + startedAt + ".m4a");
+        temporary = new File(tempFolder(app), "rec_" + startedAt + ".m4a");
         starting = true;
 
         try {
@@ -294,7 +321,7 @@ public final class CallRecorder {
             return;
         }
         if (startedAt == 0) startedAt = System.currentTimeMillis();
-        if (temporary == null) temporary = new File(folder(app), "rec_" + startedAt + ".m4a");
+        if (temporary == null) temporary = new File(tempFolder(app), "rec_" + startedAt + ".m4a");
 
         for (int candidate : SOURCES) {
             MediaRecorder next = null;
@@ -425,13 +452,19 @@ public final class CallRecorder {
 
         String who = name != null && !name.trim().isEmpty() ? name : number;
         if (who == null || who.trim().isEmpty()) who = "Unknown number";
-        String base = stamp(start) + "_" + label(type, incoming) + "_" + clean(who);
-        File target = unique(new File(file.getParentFile(), base + ".m4a"));
-        if (!move(file, target)) return;
-        // Read the length now, off the UI thread, so the history lists open without touching every file.
-        duration(target);
-        LokiLog.debug("call recording: saved " + target.getName() + " (" + (target.length() / 1024) + " KB, "
-                + duration + "s)");
+        final String fileName = stamp(start) + "_" + label(type, incoming) + "_" + clean(who) + ".m4a";
+        long bytes = file.length();
+        try {
+            publish(app, file, fileName);
+            file.delete();
+            LokiLog.debug("call recording: saved Music/" + FOLDER + "/" + fileName + " (" + (bytes / 1024) + " KB, "
+                    + duration + "s)");
+        } catch (Throwable error) {
+            // Keep the call instead of losing it; the next app start moves what is in the private folder out.
+            File kept = unique(new File(tempFolder(app), fileName));
+            move(file, kept);
+            LokiLog.note("call recording: could not save " + fileName + " to Music: " + error);
+        }
     }
 
     private static boolean canReadCallLog(Context app) {
@@ -539,57 +572,136 @@ public final class CallRecorder {
         }
     }
 
-    /** The finished recordings, newest first. Temporary files from an interrupted call are left out. */
-    public static List<File> recordings(Context context) {
-        List<File> files = new ArrayList<>();
-        if (context == null) return files;
+    /** One saved call in Music/Loki Call Recordings. */
+    public static final class Recording {
+        public final Uri uri;
+        public final String title;
+        public final String subtitle;
+        public final long size;
+
+        Recording(Uri uri, String title, String subtitle, long size) {
+            this.uri = uri;
+            this.title = title;
+            this.subtitle = subtitle;
+            this.size = size;
+        }
+    }
+
+    /** Moves recordings made by older builds out of the app's private folder. Runs off the UI thread. */
+    private static void migrate(Context app) {
+        File legacy = new File(app.getFilesDir(), TEMP_FOLDER);
+        File[] files = legacy.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            String name = file.getName();
+            if (!file.isFile() || !name.endsWith(".m4a") || name.startsWith("rec_")) continue;
+            try {
+                publish(app, file, name);
+                file.delete();
+            } catch (Throwable error) {
+                LokiLog.note("call recording: could not move " + name + " to Music: " + error);
+                return;
+            }
+        }
+    }
+
+    /** Copies a finished temp file into Music/Loki Call Recordings and returns its MediaStore row. */
+    private static Uri publish(Context app, File file, String displayName) throws Exception {
+        ContentResolver resolver = app.getContentResolver();
+        String name = displayName.endsWith(".m4a") ? displayName : displayName + ".m4a";
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        values.put(MediaStore.MediaColumns.TITLE, name);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, MIME);
+        Uri collection;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/" + FOLDER);
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        } else {
+            File folder = publicFolder();
+            if (!folder.exists() && !folder.mkdirs()) throw new IllegalStateException("could not create " + folder);
+            values.put(MediaStore.MediaColumns.DATA, unique(new File(folder, name)).getAbsolutePath());
+            collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+        }
+        Uri uri = resolver.insert(collection, values);
+        if (uri == null) throw new IllegalStateException("MediaStore refused the recording");
+        try (InputStream in = new FileInputStream(file); OutputStream out = resolver.openOutputStream(uri)) {
+            if (out == null) throw new IllegalStateException("could not open the file in Music");
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+            out.flush();
+        } catch (Exception error) {
+            resolver.delete(uri, null, null);
+            throw error;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(uri, done, null, null);
+        }
+        return uri;
+    }
+
+    private static Uri collection() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                : MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+    }
+
+    /** Every finished recording, newest first: the name, time and length each list row shows. */
+    public static List<Recording> history(Context context) {
+        List<Recording> items = new ArrayList<>();
+        if (context == null) return items;
+        Context app = application(context);
+        Uri collection = collection();
         try {
-            File[] listed = folder(context).listFiles();
-            if (listed != null) {
-                for (File file : listed) {
-                    String name = file.getName();
-                    if (file.isFile() && name.endsWith(".m4a") && !name.startsWith("rec_")) files.add(file);
+            String[] projection = {
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.DATE_MODIFIED,
+                    MediaStore.Audio.Media.DURATION,
+            };
+            String selection;
+            String[] arguments;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                selection = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?";
+                arguments = new String[]{Environment.DIRECTORY_MUSIC + "/" + FOLDER + "/%"};
+            } else {
+                selection = MediaStore.MediaColumns.DATA + " LIKE ?";
+                arguments = new String[]{"%/" + Environment.DIRECTORY_MUSIC + "/" + FOLDER + "/%"};
+            }
+            Cursor cursor = app.getContentResolver().query(collection, projection, selection, arguments,
+                    MediaStore.MediaColumns.DATE_MODIFIED + " DESC");
+            if (cursor != null) {
+                try {
+                    while (cursor.moveToNext()) {
+                        long id = cursor.getLong(0);
+                        String name = cursor.getString(1);
+                        long bytes = cursor.getLong(2);
+                        long modified = cursor.getLong(3) * 1000L;
+                        long length = cursor.getLong(4);
+                        Uri uri = ContentUris.withAppendedId(collection, id);
+                        if (length <= 0) length = duration(app, uri, bytes, modified);
+                        items.add(describe(uri, name, modified, length, bytes));
+                    }
+                } finally {
+                    cursor.close();
                 }
             }
         } catch (Throwable error) {
-            LokiLog.debug("call recording: could not list the folder: " + error);
+            LokiLog.note("call recording: could not list Music/" + FOLDER + ": " + error);
         }
-        Collections.sort(files, new Comparator<File>() {
-            @Override
-            public int compare(File left, File right) {
-                return Long.compare(right.lastModified(), left.lastModified());
-            }
-        });
-        return files;
-    }
-
-    /** One saved call: the caller's name, and the line the history lists show under it. */
-    public static final class Recording {
-        public final File file;
-        public final String title;
-        public final String subtitle;
-
-        Recording(File file, String title, String subtitle) {
-            this.file = file;
-            this.title = title;
-            this.subtitle = subtitle;
-        }
-    }
-
-    /** Every finished recording, newest first, with its caller, time and length read from the file. */
-    public static List<Recording> history(Context context) {
-        List<Recording> items = new ArrayList<>();
-        for (File file : recordings(context)) items.add(describe(file));
         return items;
     }
 
-    /** The name, time and length one file shows in the history: Incoming · 7 Dec 2026, 22:00 · 1:23 · 890 KB. */
-    public static Recording describe(File file) {
-        String name = file.getName();
-        String base = name.endsWith(".m4a") ? name.substring(0, name.length() - 4) : name;
+    /** The name, time and length one recording shows: Incoming · 7 Dec 2026, 22:00 · 1:23 · 890 KB. */
+    public static Recording describe(Uri uri, String name, long date, long length, long bytes) {
+        String base = name == null ? "" : name.endsWith(".m4a") ? name.substring(0, name.length() - 4) : name;
         String title = base;
         String direction = "Call";
-        long date = file.lastModified();
 
         Matcher matcher = FILE_NAME.matcher(base);
         if (matcher.matches()) {
@@ -600,38 +712,59 @@ public final class CallRecorder {
                 Date parsed = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.ROOT).parse(matcher.group(1));
                 if (parsed != null) date = parsed.getTime();
             } catch (Throwable ignored) {
-                // The file's own timestamp then.
+                // The MediaStore timestamp then.
             }
         }
 
         String when = new SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(new Date(date));
-        long length = duration(file);
         StringBuilder subtitle = new StringBuilder(direction).append(" \u00b7 ").append(when);
         if (length > 0) subtitle.append(" \u00b7 ").append(clock(length));
-        subtitle.append(" \u00b7 ").append(size(file.length()));
-        return new Recording(file, title, subtitle.toString());
+        subtitle.append(" \u00b7 ").append(size(bytes));
+        return new Recording(uri, title, subtitle.toString(), bytes);
     }
 
-    /** The file's length in milliseconds, cached: 0 while it is unreadable or still being written. */
-    public static long duration(File file) {
-        if (file == null) return 0;
-        String key = file.getAbsolutePath() + ":" + file.length() + ":" + file.lastModified();
+    /** Deletes the MediaStore row, and with it the file in Music. */
+    public static boolean delete(Context context, Recording recording) {
+        if (context == null || recording == null) return false;
+        try {
+            return context.getContentResolver().delete(recording.uri, null, null) > 0;
+        } catch (Throwable error) {
+            LokiLog.note("call recording: could not delete " + recording.title + ": " + error);
+            return false;
+        }
+    }
+
+    /** The chooser that shares one recording as an audio file. */
+    public static Intent shareIntent(Recording recording) {
+        Intent send = new Intent(Intent.ACTION_SEND)
+                .setType(MIME)
+                .putExtra(Intent.EXTRA_STREAM, recording.uri)
+                .putExtra(Intent.EXTRA_SUBJECT, recording.title)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return Intent.createChooser(send, "Share " + recording.title)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    }
+
+    /** Opens one recording in whatever audio app the user has. */
+    public static Intent viewIntent(Recording recording) {
+        return new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(recording.uri, MIME)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    }
+
+    private static long duration(Context app, Uri uri, long bytes, long modified) {
+        String key = uri + ":" + bytes + ":" + modified;
         Long known = DURATIONS.get(key);
         if (known != null) return known;
-        long length = readDuration(file);
-        DURATIONS.put(key, length);
-        return length;
-    }
-
-    private static long readDuration(File file) {
         MediaMetadataRetriever retriever = null;
+        long length = 0;
         try {
             retriever = new MediaMetadataRetriever();
-            retriever.setDataSource(file.getAbsolutePath());
+            retriever.setDataSource(app, uri);
             String value = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-            return value == null ? 0 : Long.parseLong(value);
+            if (value != null) length = Long.parseLong(value);
         } catch (Throwable error) {
-            return 0;
+            length = 0;
         } finally {
             if (retriever != null) {
                 try {
@@ -641,6 +774,8 @@ public final class CallRecorder {
                 }
             }
         }
+        DURATIONS.put(key, length);
+        return length;
     }
 
     public static String clock(long millis) {
@@ -656,11 +791,16 @@ public final class CallRecorder {
 
     /** "3 recordings · 12.4 MB", for the Calls page. */
     public static String summary(Context context) {
-        List<File> files = recordings(context);
+        List<Recording> files = history(context);
         if (files.isEmpty()) return "No recordings yet";
         long bytes = 0;
-        for (File file : files) bytes += file.length();
+        for (Recording recording : files) bytes += recording.size;
         return files.size() + (files.size() == 1 ? " recording" : " recordings") + " \u00b7 " + size(bytes);
+    }
+
+    /** Where the files are, for the screens that tell the user where to copy them from. */
+    public static String location() {
+        return Environment.DIRECTORY_MUSIC + "/" + FOLDER;
     }
 
     public static String size(long bytes) {
@@ -682,10 +822,14 @@ public final class CallRecorder {
         }
     }
 
-    private static File folder(Context context) {
-        File folder = new File(context.getFilesDir(), FOLDER);
+    private static File tempFolder(Context context) {
+        File folder = new File(context.getFilesDir(), TEMP_FOLDER);
         if (!folder.exists()) folder.mkdirs();
         return folder;
+    }
+
+    private static File publicFolder() {
+        return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), FOLDER);
     }
 
     private static Context application(Context context) {

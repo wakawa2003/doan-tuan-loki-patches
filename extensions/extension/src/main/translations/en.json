@@ -203,7 +203,8 @@
   "Allow microphone access": "Allow microphone access",
   "Required for call recording. Android asks once.": "Required for call recording. Android asks once.",
   "No recordings yet": "No recordings yet",
-  "While \"Record calls\" is on, incoming and outgoing calls are saved here automatically.": "While \"Record calls\" is on, incoming and outgoing calls are saved here automatically.",
+  "While \"Record calls\" is on, incoming and outgoing calls are saved to Music/Loki Call Recordings automatically.": "While \"Record calls\" is on, incoming and outgoing calls are saved to Music/Loki Call Recordings automatically.",
   "Manage recordings": "Manage recordings",
-  "Opens the full list, where a long press deletes a recording.": "Opens the full list, where a long press deletes a recording."
+  "Long press a recording here or in the full list to share it, open it in another app or delete it.": "Long press a recording here or in the full list to share it, open it in another app or delete it.",
+  "Saved in": "Saved in"
 }

@@ -7,8 +7,12 @@ package app.loki.extension;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
+import android.media.AudioAttributes;
 import android.media.MediaPlayer;
+import android.net.Uri;
 import android.os.Bundle;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -20,14 +24,14 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
+import android.widget.Toast;
 
-import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The recording history: one row per call, tap to play, long press to delete. Built in code because an extension
- * cannot ship layout resources. Opened from Loki Patches › Calls.
+ * The recording history: one row per call, tap to play, long press to share, open with another app or delete. Built
+ * in code because an extension cannot ship layout resources. Opened from Loki Patches › Calls.
  */
 public final class CallRecordingsActivity extends Activity {
     private ListView list;
@@ -37,7 +41,7 @@ public final class CallRecordingsActivity extends Activity {
     private RecordingAdapter adapter;
 
     private MediaPlayer player;
-    private File playing;
+    private Uri playing;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -52,8 +56,16 @@ public final class CallRecordingsActivity extends Activity {
         status = new TextView(this);
         status.setTextSize(14);
         status.setTextColor(themeColor(android.R.attr.textColorPrimary));
-        status.setPadding(0, 0, 0, dp(12));
+        status.setPadding(0, 0, 0, dp(4));
         root.addView(status);
+
+        TextView where = new TextView(this);
+        where.setText("Files: " + CallRecorder.location() + ". Long press a recording to share it or open it "
+                + "in another app.");
+        where.setTextSize(12);
+        where.setTextColor(themeColor(android.R.attr.textColorSecondary));
+        where.setPadding(0, 0, 0, dp(12));
+        root.addView(where);
 
         permission = new LinearLayout(this);
         permission.setOrientation(LinearLayout.VERTICAL);
@@ -75,7 +87,7 @@ public final class CallRecordingsActivity extends Activity {
         list.setAdapter(adapter);
         list.setOnItemClickListener((parent, view, position, id) -> play(adapter.items.get(position)));
         list.setOnItemLongClickListener((parent, view, position, id) -> {
-            confirmDelete(adapter.items.get(position));
+            showActions(adapter.items.get(position));
             return true;
         });
         root.addView(list, new LinearLayout.LayoutParams(
@@ -83,7 +95,7 @@ public final class CallRecordingsActivity extends Activity {
 
         empty = new TextView(this);
         empty.setText("No recordings yet.\n\nWhile \"Record calls\" is on, incoming and outgoing calls are saved "
-                + "here automatically.");
+                + "to Music/Loki Call Recordings automatically.");
         empty.setGravity(Gravity.CENTER);
         empty.setTextColor(themeColor(android.R.attr.textColorSecondary));
         empty.setPadding(pad, dp(48), pad, pad);
@@ -142,33 +154,33 @@ public final class CallRecordingsActivity extends Activity {
                         empty.setVisibility(hasFiles ? View.GONE : View.VISIBLE);
                         permission.setVisibility(CallRecorder.hasPermission(CallRecordingsActivity.this)
                                 ? View.GONE : View.VISIBLE);
-                        status.setText(statusText(items.size()));
+                        status.setText(statusText(items.size(), totalSize(items)));
                     }
                 });
             }
         }, "loki-recordings").start();
     }
 
-    private String statusText(int count) {
+    private String statusText(int count, long bytes) {
         if (!CallRecorder.hasPermission(this)) {
             return "Microphone access is needed before calls can be recorded. Allow it below.";
         }
         if (!CallRecorder.enabled(this)) {
             return "Record calls is off. Turn it on in Loki Patches \u203a Calls.";
         }
-        String total = CallRecorder.size(folderSize());
+        String total = CallRecorder.size(bytes);
         if (CallRecorder.isRecording()) return "Recording now. " + count + " saved \u00b7 " + total;
         return count + (count == 1 ? " recording" : " recordings") + " \u00b7 " + total;
     }
 
-    private long folderSize() {
+    private static long totalSize(List<CallRecorder.Recording> items) {
         long bytes = 0;
-        for (File file : CallRecorder.recordings(this)) bytes += file.length();
+        for (CallRecorder.Recording recording : items) bytes += recording.size;
         return bytes;
     }
 
     private void play(CallRecorder.Recording recording) {
-        if (playing != null && playing.equals(recording.file)) {
+        if (playing != null && playing.equals(recording.uri)) {
             stopPlayback();
             refresh();
             return;
@@ -176,7 +188,11 @@ public final class CallRecordingsActivity extends Activity {
         stopPlayback();
         MediaPlayer next = new MediaPlayer();
         try {
-            next.setDataSource(recording.file.getAbsolutePath());
+            next.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build());
+            next.setDataSource(this, recording.uri);
             next.setOnCompletionListener(mp -> {
                 stopPlayback();
                 refresh();
@@ -190,8 +206,8 @@ public final class CallRecordingsActivity extends Activity {
             next.prepare();
             next.start();
             player = next;
-            playing = recording.file;
-            adapter.setPlaying(recording.file);
+            playing = recording.uri;
+            adapter.setPlaying(recording.uri);
             status.setText("Playing " + recording.title);
         } catch (Throwable error) {
             try {
@@ -200,6 +216,7 @@ public final class CallRecordingsActivity extends Activity {
                 // Nothing to release.
             }
             LokiLog.note("call recording: could not play the file: " + error);
+            Toast.makeText(this, "Could not play this recording: " + error.getMessage(), Toast.LENGTH_LONG).show();
             refresh();
         }
     }
@@ -222,14 +239,44 @@ public final class CallRecordingsActivity extends Activity {
         if (adapter != null) adapter.setPlaying(null);
     }
 
+    private void showActions(final CallRecorder.Recording recording) {
+        String[] actions = {"Play", "Open with another app", "Share", "Delete"};
+        new AlertDialog.Builder(this)
+                .setTitle(recording.title)
+                .setItems(actions, (dialog, which) -> {
+                    if (which == 0) {
+                        play(recording);
+                    } else if (which == 1) {
+                        openOutside(CallRecorder.viewIntent(recording));
+                    } else if (which == 2) {
+                        openOutside(CallRecorder.shareIntent(recording));
+                    } else {
+                        confirmDelete(recording);
+                    }
+                })
+                .show();
+    }
+
+    private void openOutside(Intent intent) {
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException error) {
+            LokiLog.note("call recording: no app can open or share the audio: " + error);
+            Toast.makeText(this, "No app on this phone can open this recording.", Toast.LENGTH_LONG).show();
+        } catch (Throwable error) {
+            LokiLog.note("call recording: could not open the audio: " + error);
+            Toast.makeText(this, "Could not open this recording: " + error.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void confirmDelete(final CallRecorder.Recording recording) {
         new AlertDialog.Builder(this)
                 .setTitle("Delete recording?")
                 .setMessage(recording.title)
                 .setPositiveButton("Delete", (dialog, which) -> {
-                    if (playing != null && playing.equals(recording.file)) stopPlayback();
-                    if (!recording.file.delete()) {
-                        LokiLog.note("call recording: could not delete " + recording.file.getName());
+                    if (playing != null && playing.equals(recording.uri)) stopPlayback();
+                    if (!CallRecorder.delete(this, recording)) {
+                        LokiLog.note("call recording: could not delete " + recording.title);
                     }
                     refresh();
                 })
@@ -252,7 +299,7 @@ public final class CallRecordingsActivity extends Activity {
 
     private final class RecordingAdapter extends BaseAdapter {
         final List<CallRecorder.Recording> items = new ArrayList<>();
-        private File nowPlaying;
+        private Uri nowPlaying;
 
         void setItems(List<CallRecorder.Recording> next) {
             items.clear();
@@ -260,8 +307,8 @@ public final class CallRecordingsActivity extends Activity {
             notifyDataSetChanged();
         }
 
-        void setPlaying(File file) {
-            nowPlaying = file;
+        void setPlaying(Uri uri) {
+            nowPlaying = uri;
             notifyDataSetChanged();
         }
 
@@ -290,7 +337,7 @@ public final class CallRecordingsActivity extends Activity {
             CallRecorder.Recording recording = items.get(position);
             TextView title = row.findViewById(android.R.id.text1);
             TextView subtitle = row.findViewById(android.R.id.text2);
-            boolean current = nowPlaying != null && nowPlaying.equals(recording.file);
+            boolean current = nowPlaying != null && nowPlaying.equals(recording.uri);
             title.setText(current ? "\u25B6 " + recording.title : recording.title);
             subtitle.setText(recording.subtitle);
             return row;

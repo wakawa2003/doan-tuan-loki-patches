@@ -21,6 +21,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
@@ -43,6 +44,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import app.loki.extension.LokiLog;
 import app.loki.extension.LokiPrefs;
@@ -52,7 +54,6 @@ import app.loki.extension.SplitwiseFeatures;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -129,6 +130,8 @@ public class SettingsActivity extends Activity {
         /** Runs after this switch flips, for rows that change what another row shows. */
         final Runnable afterwards;
         final Check usable;
+        /** Long press action, or {@code null} when the row has none. */
+        Runnable hold;
         /** Reads and writes a switch that is not a LinkedIn preference; {@code null} for preference rows. */
         Toggle toggle;
         /** Whether flipping this switch needs an app restart (LinkedIn's feature switches do). */
@@ -180,6 +183,13 @@ public class SettingsActivity extends Activity {
         /** A line with a fixed description that runs {@code run} when tapped. */
         Page act(String title, String note, Runnable run) {
             return shown(title, () -> note, run, YES);
+        }
+
+        /** A line that runs {@code run} when tapped and {@code hold} when long pressed. */
+        Page act(String title, String note, Runnable run, Runnable hold) {
+            act(title, note, run);
+            rows.get(rows.size() - 1).hold = hold;
+            return this;
         }
 
         /** A read-only line: title and its current value. */
@@ -563,12 +573,12 @@ public class SettingsActivity extends Activity {
     // region Call recordings
 
     private MediaPlayer callPlayer;
-    private File callPlaying;
+    private Uri callPlaying;
 
     /** Plays one saved call in the recordings page; tapping the row that is already playing stops it. */
-    void playCallRecording(File file) {
-        if (file == null) return;
-        if (callPlaying != null && callPlaying.equals(file)) {
+    void playCallRecording(Uri uri) {
+        if (uri == null) return;
+        if (callPlaying != null && callPlaying.equals(uri)) {
             stopCallRecording();
             refresh();
             return;
@@ -576,7 +586,11 @@ public class SettingsActivity extends Activity {
         stopCallRecording();
         MediaPlayer next = new MediaPlayer();
         try {
-            next.setDataSource(file.getAbsolutePath());
+            next.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build());
+            next.setDataSource(this, uri);
             next.setOnCompletionListener(mp -> {
                 stopCallRecording();
                 refresh();
@@ -590,17 +604,59 @@ public class SettingsActivity extends Activity {
             next.prepare();
             next.start();
             callPlayer = next;
-            callPlaying = file;
+            callPlaying = uri;
             refresh();
         } catch (Throwable error) {
             releaseCallPlayer(next);
             LokiLog.note("call recording: could not play the file: " + error);
+            Toast.makeText(this, "Could not play this recording: " + error.getMessage(), Toast.LENGTH_LONG).show();
             refresh();
         }
     }
 
-    boolean isCallRecordingPlaying(File file) {
-        return callPlaying != null && callPlaying.equals(file);
+    boolean isCallRecordingPlaying(Uri uri) {
+        return callPlaying != null && callPlaying.equals(uri);
+    }
+
+    /** Long press on a recording: open it in another app, share it, or delete it. */
+    void showRecordingActions(final app.loki.extension.CallRecorder.Recording recording) {
+        String[] actions = {"Play", "Open with another app", "Share", "Delete"};
+        new AlertDialog.Builder(this)
+                .setTitle(recording.title)
+                .setItems(actions, (dialog, which) -> {
+                    if (which == 0) {
+                        playCallRecording(recording.uri);
+                    } else if (which == 1) {
+                        openRecording(app.loki.extension.CallRecorder.viewIntent(recording));
+                    } else if (which == 2) {
+                        openRecording(app.loki.extension.CallRecorder.shareIntent(recording));
+                    } else {
+                        deleteRecording(recording);
+                    }
+                })
+                .show();
+    }
+
+    private void openRecording(Intent intent) {
+        try {
+            startActivity(intent);
+        } catch (Throwable error) {
+            LokiLog.note("call recording: no app can open or share the audio: " + error);
+            Toast.makeText(this, "No app on this phone can open this recording.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void deleteRecording(final app.loki.extension.CallRecorder.Recording recording) {
+        new AlertDialog.Builder(this)
+                .setTitle("Delete recording?")
+                .setMessage(recording.title)
+                .setPositiveButton("Delete", (dialog, which) -> {
+                    if (isCallRecordingPlaying(recording.uri)) stopCallRecording();
+                    app.loki.extension.CallRecorder.delete(this, recording);
+                    refresh();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void stopCallRecording() {
@@ -1340,6 +1396,12 @@ public class SettingsActivity extends Activity {
         line.setEnabled(usable);
         line.setAlpha(usable ? 1f : 0.45f);
         line.setOnClickListener(v -> row.open.run());
+        if (row.hold != null) {
+            line.setOnLongClickListener(v -> {
+                row.hold.run();
+                return true;
+            });
+        }
         return line;
     }
 

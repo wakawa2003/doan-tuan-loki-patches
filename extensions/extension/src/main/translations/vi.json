@@ -153,7 +153,8 @@
   "Allow microphone access": "Cho phép truy cập micro",
   "Required for call recording. Android asks once.": "Cần thiết để ghi âm cuộc gọi. Android chỉ hỏi một lần.",
   "No recordings yet": "Chưa có bản ghi âm nào",
-  "While \"Record calls\" is on, incoming and outgoing calls are saved here automatically.": "Khi \"Ghi âm cuộc gọi\" đang bật, cuộc gọi đến và đi được tự động lưu tại đây.",
+  "While \"Record calls\" is on, incoming and outgoing calls are saved to Music/Loki Call Recordings automatically.": "Khi \"Ghi âm cuộc gọi\" đang bật, cuộc gọi đến và đi được tự động lưu vào Music/Loki Call Recordings.",
   "Manage recordings": "Quản lý bản ghi âm",
-  "Opens the full list, where a long press deletes a recording.": "Mở danh sách đầy đủ, nơi nhấn giữ để xoá một bản ghi âm."
+  "Long press a recording here or in the full list to share it, open it in another app or delete it.": "Nhấn giữ một bản ghi âm ở đây hoặc trong danh sách đầy đủ để chia sẻ, mở bằng ứng dụng khác hoặc xoá.",
+  "Saved in": "Lưu tại"
 }
