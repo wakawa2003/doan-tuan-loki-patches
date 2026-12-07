@@ -41,6 +41,10 @@ Each file is named `date_time_Incoming_Name.m4a` (or `Outgoing`), using the cont
 saved in **Music/Loki Call Recordings** on the phone, so a file manager or USB copy can take it out. Recordings made
 by older builds are moved there automatically.
 
+To hear one contact's calls from their own call history, open that contact in Truecaller → **Calls** and tap the
+three-dot menu → **View call recording**. The list opens filtered to that person; **Show all recordings** clears the
+filter.
+
 **Both sides of the call:** Android 10 and newer do not give third-party apps the call-audio source. The patch tries
 it first anyway (a few manufacturer ROMs allow it), then voice communication, then the microphone. On most phones
 the other person is heard only through the phone's microphone, so put the call on speaker for a louder recording.
@@ -72,6 +76,12 @@ turn it off: two recorders cannot use the microphone at the same time.
 **Why is the other side quiet?**
 See **Both sides of the call** above: Android blocks the real call-audio source for third-party apps on Android 10+.
 Use the speaker, or root the phone and install the app as a system app.
+
+**The recording is silent even with the microphone allowed.**
+Open Loki Patches → **Calls** → **Audio source** and try **Microphone** or **Voice communication**; the patch then
+records with that source first. Automatic mode already skips a source after six seconds of digital silence and tries
+the next one. A recording whose name ends in `_Silent` heard nothing at all: on that phone Android muted every input
+during the call, which third-party apps cannot work around without root or a system install.
 
 **Some premium screens are empty.**
 Features whose content comes from Truecaller's servers (who viewed me, who searched for me, caller ID for unknown

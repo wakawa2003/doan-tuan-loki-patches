@@ -6,6 +6,7 @@
 package app.linkedin.extension;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 
 import app.loki.extension.CallRecorder;
@@ -309,6 +310,8 @@ final class HostPages {
                     if (on) askForMicrophone(context);
                 }
             });
+            page.shown("Audio source", () -> CallRecorder.sourceLabel(context),
+                    () -> pickRecordingSource(context), SettingsActivity.YES);
             page.shown("Recordings", () -> CallRecorder.summary(context),
                     () -> CallRecorder.showRecordings(context), SettingsActivity.YES);
             if (!CallRecorder.hasPermission(context)) {
@@ -349,6 +352,21 @@ final class HostPages {
         }
         page.reload = () -> recordings(context, screen);
         return page;
+    }
+
+    /** Which input the recorder opens: automatic, or one of the four Android sources. */
+    private static void pickRecordingSource(Context context) {
+        new AlertDialog.Builder(context)
+                .setTitle("Recording audio source")
+                .setMessage("If the recordings are silent, try Microphone or Voice communication. Android 10 and newer "
+                        + "often block call audio for other apps; the microphone may still record your side.")
+                .setSingleChoiceItems(CallRecorder.sourceLabels(), CallRecorder.sourceChoice(context),
+                        (dialog, which) -> {
+                            CallRecorder.setSourceChoice(context, which);
+                            dialog.dismiss();
+                        })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private static void askForMicrophone(Context context) {

@@ -50,8 +50,8 @@ private fun Document.element(
 @Suppress("unused")
 val callRecordingPatch = resourcePatch(
     name = "Call recording (Truecaller)",
-    description = "Records incoming and outgoing calls automatically, names each file after the caller and keeps " +
-        "a playable history in Loki Patches.",
+    description = "Records calls, names each file after the caller, saves them to Music and lists them in Loki " +
+        "Patches and in each contact's call history.",
     default = true,
 ) {
     compatibleWith(COMPATIBILITY_TRUECALLER)
@@ -117,6 +117,31 @@ val callRecordingPatch = resourcePatch(
             )
 
             document.addMenuFlag("app.loki.menu.callrec")
+        }
+
+        // The three-dot menu of a contact's call history. The item is added to the app's own menu, and the bytecode
+        // patch in truecallerMenuEntry gives it a click listener that opens the recordings filtered by that contact.
+        try {
+            document("res/menu/contact_call_history_menu.xml").use { menu ->
+                val root = menu.documentElement
+                val items = root.getElementsByTagName("item")
+                val present = (0 until items.length).any {
+                    (items.item(it) as? Element)?.getAttribute("android:id") == "@id/action_recording"
+                }
+                if (!present) {
+                    root.appendChild(
+                        menu.element(
+                            "item",
+                            "android:id" to "@id/action_recording",
+                            "android:icon" to "@drawable/ic_recordigns_border_24dp",
+                            "android:title" to "View call recording",
+                            "app:showAsAction" to "never",
+                        ),
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            // A future Truecaller may rename this menu; the item is then simply absent.
         }
     }
 }

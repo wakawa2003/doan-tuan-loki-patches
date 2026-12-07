@@ -62,12 +62,21 @@ public final class CallRecorder {
 
     static final int REQUEST_MIC = 7401;
 
-    /** Quality first, compatibility last. Each one is tried after the previous one throws. */
-    private static final int[] SOURCES = {
-            MediaRecorder.AudioSource.VOICE_CALL,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+    private static final String SOURCE_KEY = "call_recording_source";
+    /** The source the user picked, in the order the Calls page lists them. 0 is automatic. */
+    private static final int[] SOURCE_CHOICES = {
+            -1,
             MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_CALL,
             MediaRecorder.AudioSource.DEFAULT,
+    };
+    private static final String[] SOURCE_LABELS = {
+            "Automatic",
+            "Microphone",
+            "Voice communication",
+            "Voice call",
+            "Default",
     };
 
     private static final Pattern FILE_NAME = Pattern.compile(
@@ -87,6 +96,12 @@ public final class CallRecorder {
     private static long startedAt;
     private static boolean incomingCall;
     private static String callNumber;
+
+    /** The sources this call may use, in order, and how far down that list the recorder has got. */
+    private static int[] sources;
+    private static int sourceCursor;
+    /** True once the recorder heard anything at all; a whole call at 0 means Android muted the input. */
+    private static volatile boolean capturedAudio;
 
     private static boolean pendingIncoming;
     private static String pendingNumber;
@@ -162,6 +177,84 @@ public final class CallRecorder {
         LokiSwitches.set(context, SWITCH, on);
         if (!on) stop(context);
     }
+
+    // region The audio source
+
+    public static int sourceChoice(Context context) {
+        if (context == null) return 0;
+        try {
+            int saved = LokiPrefs.store(context).getInt(SOURCE_KEY, 0);
+            return saved < 0 || saved >= SOURCE_CHOICES.length ? 0 : saved;
+        } catch (Throwable error) {
+            return 0;
+        }
+    }
+
+    public static void setSourceChoice(Context context, int choice) {
+        if (context == null) return;
+        if (choice < 0 || choice >= SOURCE_CHOICES.length) return;
+        LokiPrefs.store(context).edit().putInt(SOURCE_KEY, choice).apply();
+    }
+
+    /** "Automatic (Microphone first)" or the name the user picked, for the Calls page. */
+    public static String sourceLabel(Context context) {
+        int choice = sourceChoice(context);
+        if (choice == 0) {
+            int first = automaticOrder()[0];
+            return "Automatic (" + sourceName(first) + " first)";
+        }
+        return SOURCE_LABELS[choice];
+    }
+
+    public static String[] sourceLabels() {
+        return SOURCE_LABELS.clone();
+    }
+
+    private static String sourceName(int source) {
+        for (int index = 0; index < SOURCE_CHOICES.length; index++) {
+            if (SOURCE_CHOICES[index] == source) return SOURCE_LABELS[index];
+        }
+        return "Default";
+    }
+
+    private static int chosenSource(Context context) {
+        return SOURCE_CHOICES[sourceChoice(context)];
+    }
+
+    /** Android 10 and newer rarely give VOICE_CALL; the microphone is the only source that may still be open. */
+    private static int[] automaticOrder() {
+        if (Build.VERSION.SDK_INT >= 29) {
+            return new int[]{
+                    MediaRecorder.AudioSource.MIC,
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    MediaRecorder.AudioSource.VOICE_CALL,
+                    MediaRecorder.AudioSource.DEFAULT,
+            };
+        }
+        return new int[]{
+                MediaRecorder.AudioSource.VOICE_CALL,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.DEFAULT,
+        };
+    }
+
+    /** The picked source first, then the rest of the automatic order, so the call is never left without audio. */
+    private static int[] orderedSources(Context context) {
+        int[] automatic = automaticOrder();
+        int chosen = chosenSource(context);
+        if (chosen < 0) return automatic;
+        int[] order = new int[automatic.length];
+        order[0] = chosen;
+        int count = 1;
+        for (int candidate : automatic) {
+            if (candidate == chosen) continue;
+            order[count++] = candidate;
+        }
+        return order;
+    }
+
+    // endregion
 
     public static boolean hasPermission(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 23) return context != null;
@@ -290,6 +383,9 @@ public final class CallRecorder {
         startedAt = System.currentTimeMillis();
         incomingCall = incoming;
         callNumber = number;
+        sources = orderedSources(app);
+        sourceCursor = 0;
+        capturedAudio = false;
         temporary = new File(tempFolder(app), "rec_" + startedAt + ".m4a");
         starting = true;
 
@@ -323,7 +419,9 @@ public final class CallRecorder {
         if (startedAt == 0) startedAt = System.currentTimeMillis();
         if (temporary == null) temporary = new File(tempFolder(app), "rec_" + startedAt + ".m4a");
 
-        for (int candidate : SOURCES) {
+        if (sources == null || sources.length == 0) sources = orderedSources(app);
+        while (sourceCursor < sources.length) {
+            int candidate = sources[sourceCursor++];
             MediaRecorder next = null;
             try {
                 next = new MediaRecorder();
@@ -337,6 +435,7 @@ public final class CallRecorder {
                 recording = true;
                 starting = false;
                 LokiLog.debug("call recording: started with source " + candidate);
+                watch(app, next);
                 return;
             } catch (Throwable error) {
                 if (next != null) {
@@ -354,6 +453,68 @@ public final class CallRecorder {
         temporary.delete();
         temporary = null;
         LokiLog.note("call recording: no audio source could start");
+    }
+
+    /**
+     * Watches the live input level. A source can start and still record digital silence (VOICE_CALL on Android 10+
+     * usually does), so after six silent seconds the next source is tried. A source the user picked by hand is left
+     * alone: that is the one they asked for.
+     */
+    private static void watch(final Context app, final MediaRecorder watched) {
+        final boolean automatic = sourceChoice(app) == 0;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int silent = 0;
+                while (true) {
+                    try {
+                        Thread.sleep(1000);
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    synchronized (CallRecorder.class) {
+                        if (!recording || recorder != watched) return;
+                        int peak;
+                        try {
+                            peak = watched.getMaxAmplitude();
+                        } catch (Throwable error) {
+                            peak = 0;
+                        }
+                        if (peak > 0) {
+                            capturedAudio = true;
+                            silent = 0;
+                            continue;
+                        }
+                        silent++;
+                        if (!automatic || capturedAudio || silent < 6 || sourceCursor >= sources.length) continue;
+                        retrySilent(app, watched);
+                        return;
+                    }
+                }
+            }
+        }, "loki-recording-watch").start();
+    }
+
+    /** Drops a silent stream and opens the next source. The caller holds the class lock. */
+    private static void retrySilent(Context app, MediaRecorder current) {
+        recorder = null;
+        recording = false;
+        try {
+            current.stop();
+        } catch (Throwable ignored) {
+            // A stream that recorded nothing may refuse to stop.
+        }
+        try {
+            current.release();
+        } catch (Throwable ignored) {
+            // Already released.
+        }
+        File silent = temporary;
+        temporary = null;
+        if (silent != null) silent.delete();
+        LokiLog.debug("call recording: the source stayed silent, trying the next one");
+        begin(app);
     }
 
     /** Stops the stream, removes the notification and saves the file. Safe to call more than once. */
@@ -375,11 +536,16 @@ public final class CallRecorder {
             // Already released by stop().
         }
 
+        if (!capturedAudio) {
+            LokiLog.note("call recording: no input heard - Android blocked the call audio on this phone");
+        }
+
         final File file = temporary;
         temporary = null;
         final long started = startedAt;
         final boolean incoming = incomingCall;
         final String number = callNumber;
+        final boolean heard = capturedAudio;
         incomingCall = false;
         callNumber = null;
 
@@ -393,7 +559,7 @@ public final class CallRecorder {
         Thread thread = new Thread(new Runnable() {
             @Override
             public void run() {
-                save(app, file, started, incoming, number);
+                save(app, file, started, incoming, number, heard);
             }
         }, "loki-call-recording");
         thread.start();
@@ -422,7 +588,7 @@ public final class CallRecorder {
      * Waits for the call log entry the system writes when the call ends, then names the file after the caller,
      * the direction and the time. The entry also gives the contact name, which the phone-state broadcast does not.
      */
-    private static void save(Context app, File file, long start, boolean incoming, String fallback) {
+    private static void save(Context app, File file, long start, boolean incoming, String fallback, boolean captured) {
         String number = fallback;
         String name = null;
         long duration = 0;
@@ -452,7 +618,9 @@ public final class CallRecorder {
 
         String who = name != null && !name.trim().isEmpty() ? name : number;
         if (who == null || who.trim().isEmpty()) who = "Unknown number";
-        final String fileName = stamp(start) + "_" + label(type, incoming) + "_" + clean(who) + ".m4a";
+        // "Silent" in the name is the one thing that explains a recording nobody can hear.
+        final String fileName = stamp(start) + "_" + label(type, incoming) + "_" + clean(who)
+                + (captured ? "" : "_Silent") + ".m4a";
         long bytes = file.length();
         try {
             publish(app, file, fileName);
@@ -702,11 +870,16 @@ public final class CallRecorder {
         String base = name == null ? "" : name.endsWith(".m4a") ? name.substring(0, name.length() - 4) : name;
         String title = base;
         String direction = "Call";
+        boolean silent = false;
 
         Matcher matcher = FILE_NAME.matcher(base);
         if (matcher.matches()) {
             direction = matcher.group(2);
             String who = matcher.group(3).replace('_', ' ').trim();
+            if (who.endsWith(" Silent")) {
+                silent = true;
+                who = who.substring(0, who.length() - " Silent".length()).trim();
+            }
             title = who.isEmpty() ? "Unknown number" : who;
             try {
                 Date parsed = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.ROOT).parse(matcher.group(1));
@@ -717,7 +890,9 @@ public final class CallRecorder {
         }
 
         String when = new SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(new Date(date));
-        StringBuilder subtitle = new StringBuilder(direction).append(" \u00b7 ").append(when);
+        StringBuilder subtitle = new StringBuilder();
+        if (silent) subtitle.append("Silent \u00b7 ");
+        subtitle.append(direction).append(" \u00b7 ").append(when);
         if (length > 0) subtitle.append(" \u00b7 ").append(clock(length));
         subtitle.append(" \u00b7 ").append(size(bytes));
         return new Recording(uri, title, subtitle.toString(), bytes);
@@ -812,9 +987,15 @@ public final class CallRecorder {
     }
 
     public static void showRecordings(Context context) {
+        showRecordings(context, null);
+    }
+
+    /** Opens the history, optionally only the recordings whose caller matches [filter]. */
+    public static void showRecordings(Context context, String filter) {
         if (context == null) return;
         try {
             Intent intent = new Intent(context, CallRecordingsActivity.class);
+            if (filter != null && !filter.trim().isEmpty()) intent.putExtra(CallRecordingsActivity.EXTRA_FILTER, filter.trim());
             if (!(context instanceof Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
         } catch (Throwable error) {

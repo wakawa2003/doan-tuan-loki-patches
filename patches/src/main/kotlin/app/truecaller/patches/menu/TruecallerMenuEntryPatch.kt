@@ -9,11 +9,16 @@ import app.loki.patches.universal.menuPatch
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
+import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.bytecodePatch
 import app.morphe.patcher.patch.resourcePatch
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import org.w3c.dom.Element
 
 /** Material's outlined puzzle piece ("extension"), the Loki Patches mark, on Truecaller's 24x24 icon grid. */
@@ -95,6 +100,81 @@ private val watchFragmentViewCreated = Fingerprint(
     parameters = listOf("Landroid/view/View;", "Landroid/os/Bundle;"),
 )
 
+private const val CONTACT_CALL_HISTORY =
+    "Lcom/truecaller/contact_call_history/ui/main/ContactCallHistoryActivity;"
+private const val CALL_HISTORY_MENU = "Lapp/loki/extension/CallHistoryMenu;"
+
+/**
+ * Adds "View call recording" to the three-dot menu of a contact's call history. The popup is built by a renamed
+ * synthetic listener, so it is found through the activity's own onCreateOptionsMenu and the popup wrapper through
+ * its (Context, View, int) constructor, not by a name that a Truecaller update would change.
+ */
+private fun BytecodePatchContext.installCallHistoryMenu() {
+    val activity = mutableClassDefBy(CONTACT_CALL_HISTORY)
+    val options = activity.methods.firstOrNull {
+        it.name == "onCreateOptionsMenu" &&
+            it.parameterTypes.map { type -> type.toString() } == listOf("Landroid/view/Menu;")
+    } ?: throw PatchException("Truecaller: ContactCallHistoryActivity.onCreateOptionsMenu not found")
+
+    var listenerType: String? = null
+    for (instruction in options.implementation?.instructions ?: emptyList()) {
+        if (instruction.opcode != Opcode.NEW_INSTANCE) continue
+        val type = (instruction as? ReferenceInstruction)?.reference as? TypeReference ?: continue
+        val candidate = classDefByOrNull(type.type) ?: continue
+        val madeByActivity = candidate.methods.any { method ->
+            method.name == "<init>" && method.parameterTypes.map { parameter -> parameter.toString() } ==
+                listOf(CONTACT_CALL_HISTORY, "B")
+        }
+        if (madeByActivity) {
+            listenerType = type.type
+            break
+        }
+    }
+    val listener = mutableClassDefBy(
+        listenerType ?: throw PatchException("Truecaller: contact call history menu listener not found"),
+    )
+    val click = listener.methods.firstOrNull {
+        it.name == "onClick" &&
+            it.parameterTypes.map { type -> type.toString() } == listOf("Landroid/view/View;")
+    } ?: throw PatchException("Truecaller: contact call history menu click not found")
+
+    val code = click.implementation?.instructions?.toList()
+        ?: throw PatchException("Truecaller: contact call history menu click has no body")
+    var popupRegister = -1
+    var anchor = -1
+    for ((index, instruction) in code.withIndex()) {
+        if (instruction.opcode != Opcode.NEW_INSTANCE) continue
+        val type = ((instruction as? ReferenceInstruction)?.reference as? TypeReference)?.type ?: continue
+        val popup = classDefByOrNull(type) ?: continue
+        val wrapper = popup.methods.any { method ->
+            method.name == "<init>" && method.parameterTypes.map { parameter -> parameter.toString() } ==
+                listOf("Landroid/content/Context;", "Landroid/view/View;", "I")
+        }
+        if (!wrapper) continue
+        val register = (instruction as? OneRegisterInstruction)?.registerA ?: continue
+        // The wrapper inflates the menu with a single int, then the activity's own items are added to it.
+        for (next in index + 1 until code.size) {
+            val call = code[next]
+            if (call.opcode != Opcode.INVOKE_VIRTUAL) continue
+            val reference = (call as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (reference.definingClass != type) continue
+            if (reference.parameterTypes.map { parameter -> parameter.toString() } != listOf("I")) continue
+            val registers = call as? FiveRegisterInstruction ?: continue
+            if (registers.registerC != register) continue
+            popupRegister = register
+            anchor = next
+            break
+        }
+        if (anchor >= 0) break
+    }
+    if (anchor < 0) throw PatchException("Truecaller: contact call history popup menu not found")
+
+    click.addInstructions(
+        anchor + 1,
+        "invoke-static {v$popupRegister, p0}, $CALL_HISTORY_MENU->installFromPopup(Ljava/lang/Object;Ljava/lang/Object;)V",
+    )
+}
+
 /**
  * The Loki Patches entry inside Truecaller. Branding, so it is internal: it applies with every Truecaller patch
  * and never shows as a checkbox in Manager, and no launcher icon is added.
@@ -123,5 +203,12 @@ internal val truecallerMenuEntry = bytecodePatch {
                 return-void
             """,
         )
+
+        // Truecaller 26.46.7 and 26.47.6 share this layout; if a future build reshuffles it the feature is skipped
+        // instead of breaking every Truecaller patch with it.
+        try {
+            installCallHistoryMenu()
+        } catch (_: PatchException) {
+        }
     }
 }

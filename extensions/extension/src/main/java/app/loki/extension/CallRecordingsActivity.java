@@ -28,25 +28,32 @@ import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * The recording history: one row per call, tap to play, long press to share, open with another app or delete. Built
  * in code because an extension cannot ship layout resources. Opened from Loki Patches › Calls.
  */
 public final class CallRecordingsActivity extends Activity {
+    static final String EXTRA_FILTER = "filter";
+
     private ListView list;
     private TextView status;
     private TextView empty;
     private LinearLayout permission;
+    private Button showAll;
     private RecordingAdapter adapter;
 
     private MediaPlayer player;
     private Uri playing;
+    private String filter;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        setTitle("Call recordings");
+        filter = getIntent().getStringExtra(EXTRA_FILTER);
+        if (filter != null && filter.trim().isEmpty()) filter = null;
+        setTitle(filter == null ? "Call recordings" : "Call recordings \u00b7 " + filter);
 
         int pad = dp(16);
         LinearLayout root = new LinearLayout(this);
@@ -66,6 +73,17 @@ public final class CallRecordingsActivity extends Activity {
         where.setTextColor(themeColor(android.R.attr.textColorSecondary));
         where.setPadding(0, 0, 0, dp(12));
         root.addView(where);
+
+        showAll = new Button(this);
+        showAll.setText("Show all recordings");
+        showAll.setOnClickListener(view -> {
+            filter = null;
+            setTitle("Call recordings");
+            showAll.setVisibility(View.GONE);
+            refresh();
+        });
+        showAll.setVisibility(filter == null ? View.GONE : View.VISIBLE);
+        root.addView(showAll);
 
         permission = new LinearLayout(this);
         permission.setOrientation(LinearLayout.VERTICAL);
@@ -140,10 +158,14 @@ public final class CallRecordingsActivity extends Activity {
     private void refresh() {
         if (isFinishing()) return;
         final Context context = this;
+        final String query = filter;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final List<CallRecorder.Recording> items = CallRecorder.history(context);
+                final List<CallRecorder.Recording> items = new ArrayList<>();
+                for (CallRecorder.Recording recording : CallRecorder.history(context)) {
+                    if (matches(recording, query)) items.add(recording);
+                }
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -152,13 +174,29 @@ public final class CallRecordingsActivity extends Activity {
                         boolean hasFiles = !items.isEmpty();
                         list.setVisibility(hasFiles ? View.VISIBLE : View.GONE);
                         empty.setVisibility(hasFiles ? View.GONE : View.VISIBLE);
+                        empty.setText(query == null
+                                ? "No recordings yet.\n\nWhile \"Record calls\" is on, incoming and outgoing calls are "
+                                        + "saved to Music/Loki Call Recordings automatically."
+                                : "No recordings for " + query + " yet.");
                         permission.setVisibility(CallRecorder.hasPermission(CallRecordingsActivity.this)
                                 ? View.GONE : View.VISIBLE);
+                        showAll.setVisibility(query == null ? View.GONE : View.VISIBLE);
                         status.setText(statusText(items.size(), totalSize(items)));
                     }
                 });
             }
         }, "loki-recordings").start();
+    }
+
+    /** A recording belongs to a contact when its caller or its line (direction, time, length) names that contact. */
+    private static boolean matches(CallRecorder.Recording recording, String query) {
+        if (query == null) return true;
+        String needle = query.trim().toLowerCase(Locale.getDefault());
+        if (needle.isEmpty()) return true;
+        String line = (recording.title + " " + recording.subtitle).toLowerCase(Locale.getDefault());
+        if (line.contains(needle)) return true;
+        String digits = needle.replaceAll("\\D+", "");
+        return !digits.isEmpty() && line.replaceAll("\\D+", "").contains(digits);
     }
 
     private String statusText(int count, long bytes) {
